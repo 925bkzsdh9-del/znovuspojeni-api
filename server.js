@@ -197,6 +197,36 @@ app.post("/api/encounters", async (req, res) => {
   }
 });
 
+app.delete("/api/encounters/:id", async (req, res) => {
+  const userId = getUserId(req);
+  const encounterId = String(req.params.id || "");
+
+  const client = await pool.connect();
+  try {
+    const encRes = await client.query(
+      `SELECT id, author_id FROM encounters WHERE id = $1 AND status = 'active'`,
+      [encounterId]
+    );
+    if (!encRes.rows.length) {
+      return res.status(404).json({ error: "Vzkaz nebyl nalezen." });
+    }
+    if (encRes.rows[0].author_id !== userId) {
+      return res.status(403).json({ error: "Můžeš smazat jen svůj vlastní vzkaz." });
+    }
+
+    await client.query(
+      `UPDATE encounters SET status = 'deleted' WHERE id = $1`,
+      [encounterId]
+    );
+    res.json({ ok: true });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Nepodařilo se smazat vzkaz." });
+  } finally {
+    client.release();
+  }
+});
+
 app.post("/api/encounters/:id/threads", async (req, res) => {
   const userId = getUserId(req);
   const encounterId = String(req.params.id || "");
@@ -391,5 +421,5 @@ app.get("/health", (_req, res) => {
 });
 
 app.listen(port, () => {
-  console.log(`ZnovuSpojeni API listening on port ${port}`);
+  console.log(`Server listening on port ${port}`);
 });
