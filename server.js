@@ -7,6 +7,12 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 const AUTH_SECRET = process.env.AUTH_SECRET || crypto.randomBytes(32).toString("hex");
 const DATABASE_URL = process.env.DATABASE_URL;
+const ADMIN_USERS = new Set(
+  (process.env.ADMIN_USERS || "dusan112")
+    .split(",")
+    .map((u) => u.trim().toLowerCase())
+    .filter(Boolean)
+);
 
 app.use(express.json());
 app.use((req, res, next) => {
@@ -64,6 +70,10 @@ async function initDb() {
 
 function normalizeUsername(raw) {
   return String(raw || "").trim().toLowerCase();
+}
+
+function isAdmin(username) {
+  return Boolean(username && ADMIN_USERS.has(normalizeUsername(username)));
 }
 
 function hashPassword(password) {
@@ -152,7 +162,7 @@ app.post("/auth/register", async (req, res) => {
     }
 
     const token = signToken(username);
-    res.json({ token, username });
+    res.json({ token, username, isAdmin: isAdmin(username) });
   } catch (err) {
     res.status(500).json({ error: "Registrace se nezdařila." });
   }
@@ -182,7 +192,7 @@ app.post("/auth/login", async (req, res) => {
     }
 
     const token = signToken(username);
-    res.json({ token, username });
+    res.json({ token, username, isAdmin: isAdmin(username) });
   } catch (err) {
     res.status(500).json({ error: "Přihlášení se nezdařilo." });
   }
@@ -190,7 +200,7 @@ app.post("/auth/login", async (req, res) => {
 
 app.get("/auth/me", (req, res) => {
   const username = getAuthUser(req);
-  res.json({ username });
+  res.json({ username, isAdmin: isAdmin(username) });
 });
 
 app.get("/posts", async (req, res) => {
@@ -258,12 +268,13 @@ app.delete("/posts/:id", async (req, res) => {
   const username = getAuthUser(req);
   if (!username) return res.status(401).json({ error: "Nejsi přihlášen." });
   const id = Number(req.params.id);
+  const admin = isAdmin(username);
 
   try {
     if (pool) {
       const existing = await pool.query("SELECT author_username FROM posts WHERE id = $1", [id]);
       if (existing.rows.length === 0) return res.status(404).json({ error: "Vzkaz nenalezen." });
-      if (existing.rows[0].author_username !== username) {
+      if (existing.rows[0].author_username !== username && !admin) {
         return res.status(403).json({ error: "Můžeš smazat jen vlastní vzkaz." });
       }
       await pool.query("DELETE FROM posts WHERE id = $1", [id]);
@@ -272,7 +283,7 @@ app.delete("/posts/:id", async (req, res) => {
 
     const idx = memoryPosts.findIndex((p) => p.id === id);
     if (idx === -1) return res.status(404).json({ error: "Vzkaz nenalezen." });
-    if (memoryPosts[idx].author_username !== username) {
+    if (memoryPosts[idx].author_username !== username && !admin) {
       return res.status(403).json({ error: "Můžeš smazat jen vlastní vzkaz." });
     }
     memoryPosts.splice(idx, 1);
@@ -327,6 +338,42 @@ app.post("/posts/:id/replies", async (req, res) => {
     res.status(201).json({ reply });
   } catch (err) {
     res.status(500).json({ error: "Nepodařilo se odeslat reakci." });
+  }
+});
+
+app.delete("/replies/:id", async (req, res) => {
+  const username = getAuthUser(req);
+  if (!username) return res.status(401).json({ error: "Nejsi přihlášen." });
+  const replyId = Number(req.params.id);
+  const admin = isAdmin(username);
+
+  try {
+    if (pool) {
+      const existing = await pool.query("SELECT author_username FROM replies WHERE id = $1", [
+        replyId,
+      ]);
+      if (existing.rows.length === 0) return res.status(404).json({ error: "Reakce nenalezena." });
+      if (existing.rows[0].author_username !== username && !admin) {
+        return res.status(403).json({ error: "Nemáš právo smazat tuto reakci." });
+      }
+      await pool.query("DELETE FROM replies WHERE id = $1", [replyId]);
+      return res.json({ ok: true });
+    }
+
+    for (const [postId, list] of memoryReplies.entries()) {
+      const idx = list.findIndex((r) => r.id === replyId);
+      if (idx !== -1) {
+        if (list[idx].author_username !== username && !admin) {
+          return res.status(403).json({ error: "Nemáš právo smazat tuto reakci." });
+        }
+        list.splice(idx, 1);
+        memoryReplies.set(postId, list);
+        return res.json({ ok: true });
+      }
+    }
+    res.status(404).json({ error: "Reakce nenalezena." });
+  } catch (err) {
+    res.status(500).json({ error: "Nepodařilo se smazat reakci." });
   }
 });
 
