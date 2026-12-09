@@ -141,4 +141,251 @@ app.post("/api/encounters", async (req, res) => {
     return res.status(400).json({ error: "Vyplň všechna povinná pole." });
   }
   if (String(message).length > LIMITS.maxEncounterChars) {
-    return res.status
+    return res.status(400).json({ error: `Vzkaz může mít nejvýše ${LIMITS.maxEncounterChars} znaků.` });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const usage = await ensureUsageRow(client, userId);
+    if (usage.posts >= LIMITS.maxPostsPerDay) {
+      await client.query("ROLLBACK");
+      return res.status(429).json({ error: `Dosáhl/a jsi denního limitu ${LIMITS.maxPostsPerDay} vzkazů.` });
+    }
+
+    const id = `enc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const ins = await client.query(
+      `INSERT INTO encounters (id, author_id, city, location_label, encounter_date, time_window, person_description, situation_note, message)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, '', $8)
+       RETURNING *`,
+      [
+        id,
+        userId,
+        String(city).trim(),
+        String(locationLabel).trim(),
+        String(encounterDate).slice(0, 10),
+        String(timeWindow).trim(),
+        String(personDescription).trim(),
+        String(message).trim()
+      ]
+    );
+
+    const updUsage = await client.query(
+      `UPDATE daily_usage
+       SET posts_count = posts_count + 1
+       WHERE usage_date = $1 AND user_id = $2
+       RETURNING posts_count, initial_replies_count, unlocked_messages_count`,
+      [todayISO(), userId]
+    );
+
+    await client.query("COMMIT");
+    const u = updUsage.rows[0];
+    res.status(201).json({
+      encounter: mapEncounterRow(ins.rows[0]),
+      usage: {
+        posts: u.posts_count,
+        initialReplies: u.initial_replies_count,
+        unlockedMessages: u.unlocked_messages_count
+      }
+    });
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    console.error(err);
+    res.status(500).json({ error: "Nepodařilo se uložit vzkaz." });
+  } finally {
+    client.release();
+  }
+});
+
+app.post("/api/encounters/:id/threads", async (req, res) => {
+  const userId = getUserId(req);
+  const encounterId = String(req.params.id || "");
+  const text = String(req.body?.message || "").trim();
+
+  if (!text) {
+    return res.status(400).json({ error: "Napiš úvodní zprávu." });
+  }
+  if (text.length > LIMITS.maxInitialReplyChars) {
+    return res.status(400).json({ error: `Úvodní zpráva může mít nejvýše ${LIMITS.maxInitialReplyChars} znaků.` });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const encRes = await client.query(`SELECT id, author_id FROM encounters WHERE id = $1`, [encounterId]);
+    if (!encRes.rows.length) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Vzkaz nebyl nalezen." });
+    }
+    const authorId = encRes.rows[0].author_id;
+    if (authorId === userId) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ error: "Nelze reagovat na vlastní vzkaz." });
+    }
+
+    const usage = await ensureUsageRow(client, userId);
+    if (usage.initialReplies >= LIMITS.maxInitialRepliesPerDay) {
+      await client.query("ROLLBACK");
+      return res.status(429).json({ error: `Dosáhl/a jsi denního limitu ${LIMITS.maxInitialRepliesPerDay} úvodních reakcí.` });
+    }
+
+    const threadId = `thr_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const msgId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
+    const tIns = await client.query(
+      `INSERT INTO threads (id, encounter_id, author_id, respondent_id, status)
+       VALUES ($1, $2, $3, $4, 'pending_first_reply')
+       RETURNING *`,
+      [threadId, encounterId, authorId, userId]
+    );
+
+    const mIns = await client.query(
+      `INSERT INTO messages (id, thread_id, sender_id, body)
+       VALUES ($1, $2, $3, $4)
+       RETURNING *`,
+      [msgId, threadId, userId, text]
+    );
+
+    const updUsage = await client.query(
+      `UPDATE daily_usage
+       SET initial_replies_count = initial_replies_count + 1
+       WHERE usage_date = $1 AND user_id = $2
+       RETURNING posts_count, initial_replies_count, unlocked_messages_count`,
+      [todayISO(), userId]
+    );
+
+    await client.query("COMMIT");
+    const u = updUsage.rows[0];
+    res.status(201).json({
+      thread: {
+        id: tIns.rows[0].id,
+        encounterId: tIns.rows[0].encounter_id,
+        authorId: tIns.rows[0].author_id,
+        respondentId: tIns.rows[0].respondent_id,
+        status: tIns.rows[0].status,
+        createdAt: tIns.rows[0].created_at,
+        messages: [
+          {
+            id: mIns.rows[0].id,
+            senderId: mIns.rows[0].sender_id,
+            body: mIns.rows[0].body,
+            createdAt: mIns.rows[0].created_at
+          }
+        ]
+      },
+      usage: {
+        posts: u.posts_count,
+        initialReplies: u.initial_replies_count,
+        unlockedMessages: u.unlocked_messages_count
+      }
+    });
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    console.error(err);
+    res.status(500).json({ error: "Nepodařilo se vytvořit konverzaci." });
+  } finally {
+    client.release();
+  }
+});
+
+app.post("/api/threads/:id/messages", async (req, res) => {
+  const userId = getUserId(req);
+  const threadId = String(req.params.id || "");
+  const body = String(req.body?.body || "").trim();
+
+  if (!body) {
+    return res.status(400).json({ error: "Zpráva nesmí být prázdná." });
+  }
+  if (body.length > LIMITS.maxMessageChars) {
+    return res.status(400).json({ error: `Zpráva může mít nejvýše ${LIMITS.maxMessageChars} znaků.` });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const tRes = await client.query(`SELECT * FROM threads WHERE id = $1`, [threadId]);
+    if (!tRes.rows.length) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Konverzace nebyla nalezena." });
+    }
+    const thread = tRes.rows[0];
+    const isAuthor = thread.author_id === userId;
+    const isRespondent = thread.respondent_id === userId;
+
+    if (!isAuthor && !isRespondent) {
+      await client.query("ROLLBACK");
+      return res.status(403).json({ error: "Nemáš přístup do této konverzace." });
+    }
+
+    if (thread.status === "pending_first_reply" && !isAuthor) {
+      await client.query("ROLLBACK");
+      return res.status(403).json({ error: "Čeká se na první odpověď autora vzkazu." });
+    }
+
+    const usage = await ensureUsageRow(client, userId);
+    if (usage.unlockedMessages >= LIMITS.maxUnlockedMessagesPerDay) {
+      await client.query("ROLLBACK");
+      return res.status(429).json({ error: `Dosáhl/a jsi denního limitu ${LIMITS.maxUnlockedMessagesPerDay} zpráv.` });
+    }
+
+    const msgId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    await client.query(
+      `INSERT INTO messages (id, thread_id, sender_id, body)
+       VALUES ($1, $2, $3, $4)`,
+      [msgId, threadId, userId, body]
+    );
+
+    let nextStatus = thread.status;
+    if (thread.status === "pending_first_reply" && isAuthor) {
+      nextStatus = "unlocked";
+      await client.query(`UPDATE threads SET status = 'unlocked' WHERE id = $1`, [threadId]);
+    }
+
+    const updUsage = await client.query(
+      `UPDATE daily_usage
+       SET unlocked_messages_count = unlocked_messages_count + 1
+       WHERE usage_date = $1 AND user_id = $2
+       RETURNING posts_count, initial_replies_count, unlocked_messages_count`,
+      [todayISO(), userId]
+    );
+
+    const msgsRes = await client.query(
+      `SELECT id, sender_id, body, created_at FROM messages WHERE thread_id = $1 ORDER BY created_at ASC`,
+      [threadId]
+    );
+
+    await client.query("COMMIT");
+    const u = updUsage.rows[0];
+    res.status(201).json({
+      thread: {
+        id: thread.id,
+        encounterId: thread.encounter_id,
+        authorId: thread.author_id,
+        respondentId: thread.respondent_id,
+        status: nextStatus,
+        createdAt: thread.created_at,
+        messages: msgsRes.rows.map((m) => ({
+          id: m.id,
+          senderId: m.sender_id,
+          body: m.body,
+          createdAt: m.created_at
+        }))
+      },
+      usage: {
+        posts: u.posts_count,
+        initialReplies: u.initial_replies_count,
+        unlockedMessages: u.unlocked_messages_count
+      }
+    });
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    console.error(err);
+    res.status(500).json({ error: "Nepodařilo se odeslat zprávu." });
+  } finally {
+    client.release();
+  }
+});
+
+app.get("/health", (_req, res) => {
+  res.json({ ok: true });
+});
