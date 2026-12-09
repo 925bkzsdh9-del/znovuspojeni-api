@@ -32,6 +32,17 @@ function getUserId(req) {
   return raw.slice(0, 80) || "user_demo_1";
 }
 
+function formatMessage(m, viewerUserId) {
+  const isMine = String(m.sender_id || "") === String(viewerUserId || "");
+  return {
+    id: m.id,
+    isMine,
+    senderLabel: isMine ? "Ty" : "Druhá strana",
+    body: m.body,
+    createdAt: m.created_at
+  };
+}
+
 async function ensureUsageRow(client, userId, date = todayISO()) {
   await client.query(
     `INSERT INTO daily_usage (usage_date, user_id)
@@ -92,19 +103,13 @@ async function getThreadsForUser(client, userId) {
   const byThread = new Map();
   for (const m of mRes.rows) {
     if (!byThread.has(m.thread_id)) byThread.set(m.thread_id, []);
-    byThread.get(m.thread_id).push({
-      id: m.id,
-      senderId: m.sender_id,
-      body: m.body,
-      createdAt: m.created_at
-    });
+    byThread.get(m.thread_id).push(formatMessage(m, userId));
   }
 
   return tRes.rows.map((t) => ({
     id: t.id,
     encounterId: t.encounter_id,
-    authorId: t.author_id,
-    respondentId: t.respondent_id,
+    role: t.author_id === userId ? "author" : "respondent",
     status: t.status,
     createdAt: t.created_at,
     messages: byThread.get(t.id) || []
@@ -290,18 +295,10 @@ app.post("/api/encounters/:id/threads", async (req, res) => {
       thread: {
         id: tIns.rows[0].id,
         encounterId: tIns.rows[0].encounter_id,
-        authorId: tIns.rows[0].author_id,
-        respondentId: tIns.rows[0].respondent_id,
+        role: "respondent",
         status: tIns.rows[0].status,
         createdAt: tIns.rows[0].created_at,
-        messages: [
-          {
-            id: mIns.rows[0].id,
-            senderId: mIns.rows[0].sender_id,
-            body: mIns.rows[0].body,
-            createdAt: mIns.rows[0].created_at
-          }
-        ]
+        messages: [formatMessage(mIns.rows[0], userId)]
       },
       usage: {
         posts: u.posts_count,
@@ -380,7 +377,7 @@ app.post("/api/threads/:id/messages", async (req, res) => {
     );
 
     const msgsRes = await client.query(
-      `SELECT id, sender_id, body, created_at FROM messages WHERE thread_id = $1 ORDER BY created_at ASC`,
+      `SELECT id, thread_id, sender_id, body, created_at FROM messages WHERE thread_id = $1 ORDER BY created_at ASC`,
       [threadId]
     );
 
@@ -390,16 +387,10 @@ app.post("/api/threads/:id/messages", async (req, res) => {
       thread: {
         id: thread.id,
         encounterId: thread.encounter_id,
-        authorId: thread.author_id,
-        respondentId: thread.respondent_id,
+        role: isAuthor ? "author" : "respondent",
         status: nextStatus,
         createdAt: thread.created_at,
-        messages: msgsRes.rows.map((m) => ({
-          id: m.id,
-          senderId: m.sender_id,
-          body: m.body,
-          createdAt: m.created_at
-        }))
+        messages: msgsRes.rows.map((m) => formatMessage(m, userId))
       },
       usage: {
         posts: u.posts_count,
