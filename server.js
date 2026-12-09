@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import express from "express";
 import cors from "cors";
 import pg from "pg";
@@ -5,6 +6,16 @@ import pg from "pg";
 const { Pool } = pg;
 const app = express();
 const port = process.env.PORT || 3000;
+
+const AUTH_SECRET =
+  process.env.AUTH_SECRET ||
+  crypto.createHash("sha256").update(process.env.DATABASE_URL || "dev-secret-change-me").digest("hex");
+
+const RESEND_API_KEY = process.env.RESEND_API_KEY || "";
+const MAIL_FROM = process.env.MAIL_FROM || "ZnovuSpojení <onboarding@resend.dev>";
+
+const CODE_TTL_MINUTES = 10;
+const MAX_CODE_ATTEMPTS = 5;
 
 const LIMITS = {
   maxPostsPerDay: 5,
@@ -27,9 +38,107 @@ function todayISO() {
   return new Date().toISOString().slice(0, 10);
 }
 
-function getUserId(req) {
-  const raw = String(req.header("X-User-Id") || "user_demo_1").trim();
-  return raw.slice(0, 80) || "user_demo_1";
+function normalizeEmail(raw) {
+  return String(raw || "").trim().toLowerCase();
+}
+
+function isValidEmail(email) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email) && email.length <= 160;
+}
+
+function sha256(value) {
+  return crypto.createHash("sha256").update(String(value)).digest("hex");
+}
+
+function signSessionToken(email) {
+  const payload = Buffer.from(
+    JSON.stringify({
+      email,
+      exp: Date.now() + 1000 * 60 * 60 * 24 * 30
+    })
+  ).toString("base64url");
+
+  const sig = crypto
+    .createHmac("sha256", AUTH_SECRET)
+    .update(payload)
+    .digest("base64url");
+
+  return `${payload}.${sig}`;
+}
+
+function verifySessionToken(token) {
+  if (!token || typeof token !== "string") return null;
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+
+  const [payload, sig] = parts;
+  const expectedSig = crypto
+    .createHmac("sha256", AUTH_SECRET)
+    .update(payload)
+    .digest("base64url");
+
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length) return null;
+  if (!crypto.timingSafeEqual(sigBuf, expBuf)) return null;
+
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    if (!parsed?.email || typeof parsed.exp !== "number") return null;
+    if (Date.now() > parsed.exp) return null;
+    return normalizeEmail(parsed.email);
+  } catch {
+    return null;
+  }
+}
+
+function getAuthenticatedEmail(req) {
+  const authHeader = String(req.header("Authorization") || "");
+  if (!authHeader.startsWith("Bearer ")) return null;
+  const token = authHeader.slice(7).trim();
+  return verifySessionToken(token);
+}
+
+function requireAuth(req, res, next) {
+  const email = getAuthenticatedEmail(req);
+  if (!email) {
+    return res.status(401).json({ error: "Nejdříve se přihlas a ověř kód z e-mailu." });
+  }
+  req.userEmail = email;
+  next();
+}
+
+async function sendOtpEmail(toEmail, code) {
+  if (!RESEND_API_KEY) {
+    console.log(`[DEV OTP] Kód pro ${toEmail}: ${code} (platí ${CODE_TTL_MINUTES} min)`);
+    return;
+  }
+
+  const resp = await fetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${RESEND_API_KEY}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      from: MAIL_FROM,
+      to: [toEmail],
+      subject: `Tvůj ověřovací kód pro ZnovuSpojení: ${code}`,
+      html: `
+        <div style="font-family: Arial, sans-serif; line-height: 1.5; color: #111;">
+          <h2>Přihlášení do ZnovuSpojení</h2>
+          <p>Tvůj jednorázový ověřovací kód je:</p>
+          <p style="font-size: 28px; font-weight: 700; letter-spacing: 6px; margin: 16px 0;">${code}</p>
+          <p>Kód je platný ${CODE_TTL_MINUTES} minut. Pokud jsi o něj nežádal/a, tento e-mail ignoruj.</p>
+        </div>
+      `
+    })
+  });
+
+  if (!resp.ok) {
+    const errText = await resp.text().catch(() => "");
+    throw new Error(`Chyba při odesílání e-mailu (${resp.status}): ${errText}`);
+  }
 }
 
 function formatMessage(m, viewerUserId) {
@@ -116,16 +225,126 @@ async function getThreadsForUser(client, userId) {
   }));
 }
 
+app.post("/api/auth/request-code", async (req, res) => {
+  const email = normalizeEmail(req.body?.email);
+  if (!isValidEmail(email)) {
+    return res.status(400).json({ error: "Zadej platnou e-mailovou adresu." });
+  }
+
+  const code = String(crypto.randomInt(100000, 1000000));
+  const codeHash = sha256(`${email}:${code}`);
+  const expiresAt = new Date(Date.now() + CODE_TTL_MINUTES * 60 * 1000);
+
+  const client = await pool.connect();
+  try {
+    await client.query(
+      `INSERT INTO auth_codes (email, code_hash, expires_at, attempts, updated_at)
+       VALUES ($1, $2, $3, 0, NOW())
+       ON CONFLICT (email) DO UPDATE
+       SET code_hash = EXCLUDED.code_hash,
+           expires_at = EXCLUDED.expires_at,
+           attempts = 0,
+           updated_at = NOW()`,
+      [email, codeHash, expiresAt]
+    );
+
+    await sendOtpEmail(email, code);
+
+    res.json({
+      ok: true,
+      message: `Ověřovací kód byl odeslán na ${email} (platí ${CODE_TTL_MINUTES} minut).`
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Nepodařilo se odeslat ověřovací kód." });
+  } finally {
+    client.release();
+  }
+});
+
+app.post("/api/auth/verify-code", async (req, res) => {
+  const email = normalizeEmail(req.body?.email);
+  const code = String(req.body?.code || "").trim();
+
+  if (!isValidEmail(email) || !/^\d{6}$/.test(code)) {
+    return res.status(400).json({ error: "Zadej platný e-mail a 6místný kód." });
+  }
+
+  const client = await pool.connect();
+  try {
+    const rowRes = await client.query(
+      `SELECT email, code_hash, expires_at, attempts FROM auth_codes WHERE email = $1`,
+      [email]
+    );
+    if (!rowRes.rows.length) {
+      return res.status(400).json({ error: "Kód nebyl nalezen. Požádej o nový kód." });
+    }
+
+    const record = rowRes.rows[0];
+    if (new Date(record.expires_at).getTime() < Date.now()) {
+      await client.query(`DELETE FROM auth_codes WHERE email = $1`, [email]);
+      return res.status(400).json({ error: "Platnost kódu vypršela. Požádej o nový." });
+    }
+
+    if (record.attempts >= MAX_CODE_ATTEMPTS) {
+      await client.query(`DELETE FROM auth_codes WHERE email = $1`, [email]);
+      return res.status(429).json({ error: "Příliš mnoho chybných pokusů. Požádej o nový kód." });
+    }
+
+    const expectedHash = sha256(`${email}:${code}`);
+    const isMatch = crypto.timingSafeEqual(
+      Buffer.from(record.code_hash),
+      Buffer.from(expectedHash)
+    );
+
+    if (!isMatch) {
+      await client.query(
+        `UPDATE auth_codes SET attempts = attempts + 1 WHERE email = $1`,
+        [email]
+      );
+      return res.status(400).json({ error: "Nesprávný ověřovací kód." });
+    }
+
+    await client.query(`DELETE FROM auth_codes WHERE email = $1`, [email]);
+
+    const token = signSessionToken(email);
+    res.json({
+      ok: true,
+      token,
+      email
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Nepodařilo se ověřit kód." });
+  } finally {
+    client.release();
+  }
+});
+
 app.get("/api/bootstrap", async (req, res) => {
-  const userId = getUserId(req);
+  const userEmail = getAuthenticatedEmail(req);
   const client = await pool.connect();
   try {
     const encRes = await client.query(
       `SELECT * FROM encounters WHERE status = 'active' ORDER BY created_at DESC LIMIT 100`
     );
-    const threads = await getThreadsForUser(client, userId);
-    const usage = await ensureUsageRow(client, userId);
+
+    if (!userEmail) {
+      return res.json({
+        authenticated: false,
+        userId: null,
+        encounters: encRes.rows.map(mapEncounterRow),
+        threads: [],
+        usage: { posts: 0, initialReplies: 0, unlockedMessages: 0 }
+      });
+    }
+
+    const threads = await getThreadsForUser(client, userEmail);
+    const usage = await ensureUsageRow(client, userEmail);
+
     res.json({
+      authenticated: true,
+      userId: userEmail,
       encounters: encRes.rows.map(mapEncounterRow),
       threads,
       usage
@@ -138,8 +357,8 @@ app.get("/api/bootstrap", async (req, res) => {
   }
 });
 
-app.post("/api/encounters", async (req, res) => {
-  const userId = getUserId(req);
+app.post("/api/encounters", requireAuth, async (req, res) => {
+  const userId = req.userEmail;
   const { city, locationLabel, encounterDate, timeWindow, personDescription, message } = req.body || {};
 
   if (!city || !locationLabel || !encounterDate || !timeWindow || !personDescription || !message) {
@@ -202,8 +421,8 @@ app.post("/api/encounters", async (req, res) => {
   }
 });
 
-app.delete("/api/encounters/:id", async (req, res) => {
-  const userId = getUserId(req);
+app.delete("/api/encounters/:id", requireAuth, async (req, res) => {
+  const userId = req.userEmail;
   const encounterId = String(req.params.id || "");
 
   const client = await pool.connect();
@@ -232,8 +451,8 @@ app.delete("/api/encounters/:id", async (req, res) => {
   }
 });
 
-app.post("/api/encounters/:id/threads", async (req, res) => {
-  const userId = getUserId(req);
+app.post("/api/encounters/:id/threads", requireAuth, async (req, res) => {
+  const userId = req.userEmail;
   const encounterId = String(req.params.id || "");
   const text = String(req.body?.message || "").trim();
 
@@ -315,8 +534,8 @@ app.post("/api/encounters/:id/threads", async (req, res) => {
   }
 });
 
-app.post("/api/threads/:id/messages", async (req, res) => {
-  const userId = getUserId(req);
+app.post("/api/threads/:id/messages", requireAuth, async (req, res) => {
+  const userId = req.userEmail;
   const threadId = String(req.params.id || "");
   const body = String(req.body?.body || "").trim();
 
