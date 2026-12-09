@@ -389,3 +389,7 @@ app.post("/api/threads/:id/messages", async (req, res) => {
 app.get("/health", (_req, res) => {
   res.json({ ok: true });
 });
+
+app.listen(port, () => {
+  console.log(`ZnovuSpojeni API listening on port ${port}`);
+});
