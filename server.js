@@ -407,19 +407,6 @@ app.post("/api/threads/:id/messages", async (req, res) => {
   }
 });
 
-app.delete("/api/messages", async (_req, res) => {
-  const client = await pool.connect();
-  try {
-    const delRes = await client.query(`DELETE FROM messages`);
-    res.json({ ok: true, deletedCount: delRes.rowCount || 0 });
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: "Nepodařilo se smazat všechny zprávy." });
-  } finally {
-    client.release();
-  }
-});
-
 app.get("/health", (_req, res) => {
   res.json({ ok: true });
 });
