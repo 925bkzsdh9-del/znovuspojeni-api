@@ -99,8 +99,14 @@ async function initDb() {
       sender_username TEXT NOT NULL,
       recipient_username TEXT NOT NULL,
       text TEXT NOT NULL,
-      created_at TIMESTAMPTZ DEFAULT NOW()
+      created_at TIMESTAMPTZ DEFAULT NOW(),
+      read_at TIMESTAMPTZ DEFAULT NULL
     );
+  `);
+
+  await pool.query(`
+    ALTER TABLE direct_messages
+    ADD COLUMN IF NOT EXISTS read_at TIMESTAMPTZ DEFAULT NULL;
   `);
 
   await pool.query(`
@@ -404,18 +410,20 @@ app.get("/dm/inbox", authMiddleware, async (req, res) => {
          partner,
          COUNT(*)::int AS message_count,
          SUM(CASE WHEN sender_username = partner AND recipient_username = $1 THEN 1 ELSE 0 END)::int AS received_count,
+         SUM(CASE WHEN sender_username = partner AND recipient_username = $1 AND read_at IS NULL THEN 1 ELSE 0 END)::int AS unread_count,
          MAX(created_at) AS last_created_at
        FROM (
          SELECT
            CASE WHEN sender_username = $1 THEN recipient_username ELSE sender_username END AS partner,
            sender_username,
            recipient_username,
-           created_at
+           created_at,
+           read_at
          FROM direct_messages
          WHERE sender_username = $1 OR recipient_username = $1
        ) sub
        GROUP BY partner
-       ORDER BY last_created_at DESC NULLS LAST, received_count DESC, partner ASC`,
+       ORDER BY unread_count DESC, last_created_at DESC NULLS LAST, received_count DESC, partner ASC`,
       [me]
     );
 
@@ -425,13 +433,40 @@ app.get("/dm/inbox", authMiddleware, async (req, res) => {
         username: r.partner,
         messageCount: Number(r.message_count || 0),
         receivedCount: Number(r.received_count || 0),
+        unreadCount: Number(r.unread_count || 0),
         lastCreatedAt: r.last_created_at,
       }));
 
-    res.json({ conversations });
+    const totalUnread = conversations.reduce((sum, c) => sum + c.unreadCount, 0);
+
+    res.json({ conversations, totalUnread });
   } catch (err) {
     console.error("DM inbox error:", err);
     res.status(500).json({ error: "Nepodařilo se načíst přehled konverzací." });
+  }
+});
+
+app.post("/dm/:username/read", authMiddleware, async (req, res) => {
+  try {
+    const me = req.user.username;
+    const partner = normalizeUsername(req.params.username);
+
+    if (!partner) {
+      return res.status(400).json({ error: "Chybí uživatelské jméno partnera." });
+    }
+
+    const updated = await pool.query(
+      `UPDATE direct_messages
+       SET read_at = NOW()
+       WHERE sender_username = $2 AND recipient_username = $1 AND read_at IS NULL
+       RETURNING id`,
+      [me, partner]
+    );
+
+    res.json({ ok: true, partner, markedReadCount: updated.rowCount || 0 });
+  } catch (err) {
+    console.error("Mark DM read error:", err);
+    res.status(500).json({ error: "Nepodařilo se označit zprávy jako přečtené." });
   }
 });
 
@@ -444,8 +479,15 @@ app.get("/dm/:username", authMiddleware, async (req, res) => {
       return res.status(400).json({ error: "Chybí uživatelské jméno příjemce." });
     }
 
+    await pool.query(
+      `UPDATE direct_messages
+       SET read_at = NOW()
+       WHERE sender_username = $2 AND recipient_username = $1 AND read_at IS NULL`,
+      [me, partner]
+    );
+
     const result = await pool.query(
-      `SELECT id, sender_username, recipient_username, text, created_at
+      `SELECT id, sender_username, recipient_username, text, created_at, read_at
        FROM direct_messages
        WHERE (sender_username = $1 AND recipient_username = $2)
           OR (sender_username = $2 AND recipient_username = $1)
@@ -486,7 +528,7 @@ app.post("/dm/:username", authMiddleware, async (req, res) => {
     const inserted = await pool.query(
       `INSERT INTO direct_messages (sender_username, recipient_username, text)
        VALUES ($1, $2, $3)
-       RETURNING id, sender_username, recipient_username, text, created_at`,
+       RETURNING id, sender_username, recipient_username, text, created_at, read_at`,
       [me, recipient, text]
     );
 
