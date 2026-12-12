@@ -414,12 +414,13 @@ app.get("/dm/inbox", authMiddleware, async (req, res) => {
          WHERE sender_username = $1 OR recipient_username = $1
        ) sub
        GROUP BY partner
+       HAVING SUM(CASE WHEN sender_username = partner AND recipient_username = $1 THEN 1 ELSE 0 END) > 0
        ORDER BY received_count DESC, last_created_at DESC NULLS LAST, partner ASC`,
       [me]
     );
 
     const conversations = result.rows
-      .filter((r) => r.partner && r.partner !== me)
+      .filter((r) => r.partner && r.partner !== me && Number(r.received_count || 0) > 0)
       .map((r) => ({
         username: r.partner,
         receivedCount: Number(r.received_count || 0),
@@ -492,6 +493,38 @@ app.post("/dm/:username", authMiddleware, async (req, res) => {
   } catch (err) {
     console.error("Send DM error:", err);
     res.status(500).json({ error: "Nepodařilo se odeslat zprávu." });
+  }
+});
+
+// Smazat jednu konkrétní přímou zprávu (může odesílatel, příjemce nebo správce)
+app.delete("/dm/message/:id", authMiddleware, async (req, res) => {
+  try {
+    const msgId = Number(req.params.id);
+    if (!Number.isInteger(msgId) || msgId <= 0) {
+      return res.status(400).json({ error: "Neplatné ID zprávy." });
+    }
+
+    const found = await pool.query(
+      "SELECT id, sender_username, recipient_username FROM direct_messages WHERE id = $1",
+      [msgId]
+    );
+    if (found.rows.length === 0) {
+      return res.status(404).json({ error: "Zpráva nebyla nalezena." });
+    }
+
+    const msg = found.rows[0];
+    const isParticipant =
+      msg.sender_username === req.user.username || msg.recipient_username === req.user.username;
+
+    if (!isParticipant && !req.user.isAdmin) {
+      return res.status(403).json({ error: "Nemáš oprávnění smazat tuto zprávu." });
+    }
+
+    await pool.query("DELETE FROM direct_messages WHERE id = $1", [msgId]);
+    res.json({ ok: true, deletedId: msgId });
+  } catch (err) {
+    console.error("Delete single DM error:", err);
+    res.status(500).json({ error: "Nepodařilo se smazat zprávu." });
   }
 });
 
