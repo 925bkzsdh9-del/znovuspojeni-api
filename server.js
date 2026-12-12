@@ -74,6 +74,12 @@ async function initDatabase() {
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
 
+    ALTER TABLE direct_messages
+      ADD COLUMN IF NOT EXISTS sender_username TEXT,
+      ADD COLUMN IF NOT EXISTS recipient_username TEXT,
+      ADD COLUMN IF NOT EXISTS is_read BOOLEAN NOT NULL DEFAULT FALSE,
+      ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
     CREATE INDEX IF NOT EXISTS idx_dm_recipient_read
       ON direct_messages (recipient_username, is_read);
 
