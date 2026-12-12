@@ -399,33 +399,28 @@ app.delete("/replies/:id", authMiddleware, async (req, res) => {
 app.get("/dm/inbox", authMiddleware, async (req, res) => {
   try {
     const me = req.user.username;
+
+    // Vrací pouze uživatele, od kterých přihlášenému uživateli přišla zpráva, včetně ID příchozích zpráv
     const result = await pool.query(
       `SELECT
-         partner,
-         SUM(CASE WHEN sender_username = partner AND recipient_username = $1 THEN 1 ELSE 0 END)::int AS received_count,
+         sender_username AS partner,
+         ARRAY_AGG(id ORDER BY id ASC) AS incoming_ids,
+         MAX(id)::int AS latest_incoming_id,
          MAX(created_at) AS last_created_at
-       FROM (
-         SELECT
-           CASE WHEN sender_username = $1 THEN recipient_username ELSE sender_username END AS partner,
-           sender_username,
-           recipient_username,
-           created_at
-         FROM direct_messages
-         WHERE sender_username = $1 OR recipient_username = $1
-       ) sub
-       GROUP BY partner
-       HAVING SUM(CASE WHEN sender_username = partner AND recipient_username = $1 THEN 1 ELSE 0 END) > 0
-       ORDER BY received_count DESC, last_created_at DESC NULLS LAST, partner ASC`,
+       FROM direct_messages
+       WHERE recipient_username = $1
+         AND sender_username <> $1
+       GROUP BY sender_username
+       ORDER BY latest_incoming_id DESC, sender_username ASC`,
       [me]
     );
 
-    const conversations = result.rows
-      .filter((r) => r.partner && r.partner !== me && Number(r.received_count || 0) > 0)
-      .map((r) => ({
-        username: r.partner,
-        receivedCount: Number(r.received_count || 0),
-        lastCreatedAt: r.last_created_at,
-      }));
+    const conversations = result.rows.map((r) => ({
+      username: r.partner,
+      incomingIds: Array.isArray(r.incoming_ids) ? r.incoming_ids.map(Number) : [],
+      latestIncomingId: Number(r.latest_incoming_id || 0),
+      lastCreatedAt: r.last_created_at,
+    }));
 
     res.json({ conversations });
   } catch (err) {
