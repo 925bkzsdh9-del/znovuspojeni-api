@@ -7,7 +7,10 @@ const { Pool } = require("pg");
 const app = express();
 const PORT = process.env.PORT || 3000;
 const JWT_SECRET = process.env.JWT_SECRET || "znovuspojeni-tajny-klic-zmen-v-renderu";
-const ADMIN_USERS = new Set(["dusan112"]);
+
+const ADMIN_USERS = new Set(["dusan112", "dusan_admin"]);
+const BOOTSTRAP_ADMIN_USERNAME = "dusan_admin";
+const BOOTSTRAP_ADMIN_PASSWORD = process.env.BOOTSTRAP_ADMIN_PASSWORD || "abbyabby";
 
 if (!process.env.DATABASE_URL) {
   console.error("Chybí proměnná prostředí DATABASE_URL.");
@@ -33,6 +36,27 @@ function normalizeUsername(raw) {
 
 function isAdminUser(username) {
   return ADMIN_USERS.has(normalizeUsername(username));
+}
+
+async function ensureBootstrapAdmin() {
+  const adminUser = normalizeUsername(BOOTSTRAP_ADMIN_USERNAME);
+  const adminPass = String(BOOTSTRAP_ADMIN_PASSWORD || "");
+  if (!adminUser || adminPass.length < 6) return;
+
+  const passwordHash = await bcrypt.hash(adminPass, 10);
+  const existing = await pool.query("SELECT id FROM users WHERE username = $1", [adminUser]);
+
+  if (existing.rows.length === 0) {
+    await pool.query("INSERT INTO users (username, password_hash) VALUES ($1, $2)", [
+      adminUser,
+      passwordHash,
+    ]);
+  } else {
+    await pool.query("UPDATE users SET password_hash = $1 WHERE username = $2", [
+      passwordHash,
+      adminUser,
+    ]);
+  }
 }
 
 async function initDb() {
@@ -83,6 +107,8 @@ async function initDb() {
     CREATE INDEX IF NOT EXISTS idx_dm_pair
     ON direct_messages (sender_username, recipient_username, created_at);
   `);
+
+  await ensureBootstrapAdmin();
 }
 
 function authMiddleware(req, res, next) {
@@ -198,31 +224,6 @@ app.post("/auth/login", async (req, res) => {
   } catch (err) {
     console.error("Login error:", err);
     return res.status(500).json({ error: "Chyba při přihlašování." });
-  }
-});
-
-// DOČASNÝ ENDPOINT - po změně hesla a přihlášení smaž
-app.post("/auth/reset-password", async (req, res) => {
-  try {
-    const username = normalizeUsername(req.body?.username);
-    const newPassword = String(req.body?.newPassword || "");
-
-    if (!username || newPassword.length < 6) {
-      return res.status(400).json({ error: "Zadej uživatelské jméno a nové heslo (min. 6 znaků)." });
-    }
-
-    const found = await pool.query("SELECT id FROM users WHERE username = $1", [username]);
-    if (found.rows.length === 0) {
-      return res.status(404).json({ error: "Uživatel neexistuje." });
-    }
-
-    const passwordHash = await bcrypt.hash(newPassword, 10);
-    await pool.query("UPDATE users SET password_hash = $1 WHERE username = $2", [passwordHash, username]);
-
-    return res.json({ ok: true, username, message: "Heslo bylo změněno." });
-  } catch (err) {
-    console.error("Reset password error:", err);
-    return res.status(500).json({ error: "Nepodařilo se změnit heslo." });
   }
 });
 
