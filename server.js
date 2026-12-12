@@ -201,6 +201,31 @@ app.post("/auth/login", async (req, res) => {
   }
 });
 
+// DOČASNÝ ENDPOINT - po změně hesla a přihlášení smaž
+app.post("/auth/reset-password", async (req, res) => {
+  try {
+    const username = normalizeUsername(req.body?.username);
+    const newPassword = String(req.body?.newPassword || "");
+
+    if (!username || newPassword.length < 6) {
+      return res.status(400).json({ error: "Zadej uživatelské jméno a nové heslo (min. 6 znaků)." });
+    }
+
+    const found = await pool.query("SELECT id FROM users WHERE username = $1", [username]);
+    if (found.rows.length === 0) {
+      return res.status(404).json({ error: "Uživatel neexistuje." });
+    }
+
+    const passwordHash = await bcrypt.hash(newPassword, 10);
+    await pool.query("UPDATE users SET password_hash = $1 WHERE username = $2", [passwordHash, username]);
+
+    return res.json({ ok: true, username, message: "Heslo bylo změněno." });
+  } catch (err) {
+    console.error("Reset password error:", err);
+    return res.status(500).json({ error: "Nepodařilo se změnit heslo." });
+  }
+});
+
 app.get("/auth/me", authMiddleware, (req, res) => {
   res.json({
     id: req.user.id,
@@ -261,7 +286,7 @@ app.post("/posts", authMiddleware, async (req, res) => {
   }
 });
 
-// Smazat vzkaz
+// Smazat vzkaz (může autor vzkazu nebo správce)
 app.delete("/posts/:id", authMiddleware, async (req, res) => {
   try {
     const postId = Number(req.params.id);
@@ -341,7 +366,7 @@ app.post("/posts/:postId/replies", authMiddleware, async (req, res) => {
   }
 });
 
-// Smazat reakci
+// Smazat reakci (může autor reakce nebo správce)
 app.delete("/replies/:id", authMiddleware, async (req, res) => {
   try {
     const replyId = Number(req.params.id);
