@@ -261,7 +261,7 @@ app.post("/posts", authMiddleware, async (req, res) => {
   }
 });
 
-// Smazat vzkaz (může autor vzkazu nebo správce)
+// Smazat vzkaz
 app.delete("/posts/:id", authMiddleware, async (req, res) => {
   try {
     const postId = Number(req.params.id);
@@ -341,7 +341,7 @@ app.post("/posts/:postId/replies", authMiddleware, async (req, res) => {
   }
 });
 
-// Smazat reakci (může autor reakce nebo správce)
+// Smazat reakci
 app.delete("/replies/:id", authMiddleware, async (req, res) => {
   try {
     const replyId = Number(req.params.id);
@@ -469,7 +469,7 @@ app.post("/dm/:username", authMiddleware, async (req, res) => {
   }
 });
 
-// Smazat zprávy: odstraní všechny soukromé zprávy mezi přihlášeným uživatelem a :username
+// Smazat přímé zprávy / konverzaci s uživatelem :username
 app.delete("/dm/:username", authMiddleware, async (req, res) => {
   try {
     const me = req.user.username;
