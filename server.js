@@ -32,6 +32,106 @@ const pool = new Pool({
 app.use(cors());
 app.use(express.json({ limit: "1mb" }));
 
+async function getTableColumns(tableName) {
+  const r = await pool.query(
+    `SELECT column_name
+     FROM information_schema.columns
+     WHERE table_schema = 'public' AND table_name = $1`,
+    [tableName]
+  );
+  return new Set(r.rows.map((row) => String(row.column_name).toLowerCase()));
+}
+
+async function alignDirectMessagesSchema() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS direct_messages (
+      id SERIAL PRIMARY KEY,
+      sender_username TEXT NOT NULL,
+      recipient_username TEXT NOT NULL,
+      text TEXT NOT NULL,
+      is_read BOOLEAN DEFAULT FALSE,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+  `);
+
+  await pool.query(`
+    ALTER TABLE direct_messages
+      ADD COLUMN IF NOT EXISTS sender_username TEXT,
+      ADD COLUMN IF NOT EXISTS recipient_username TEXT,
+      ADD COLUMN IF NOT EXISTS text TEXT,
+      ADD COLUMN IF NOT EXISTS is_read BOOLEAN DEFAULT FALSE,
+      ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
+  `);
+
+  const cols = await getTableColumns("direct_messages");
+
+  if (cols.has("sender")) {
+    await pool.query(`
+      UPDATE direct_messages
+      SET sender_username = LOWER(TRIM(sender))
+      WHERE (sender_username IS NULL OR sender_username = '')
+        AND sender IS NOT NULL;
+    `);
+    await pool.query(`
+      ALTER TABLE direct_messages ALTER COLUMN sender DROP NOT NULL;
+    `).catch(() => {});
+  }
+
+  if (cols.has("recipient")) {
+    await pool.query(`
+      UPDATE direct_messages
+      SET recipient_username = LOWER(TRIM(recipient))
+      WHERE (recipient_username IS NULL OR recipient_username = '')
+        AND recipient IS NOT NULL;
+    `);
+    await pool.query(`
+      ALTER TABLE direct_messages ALTER COLUMN recipient DROP NOT NULL;
+    `).catch(() => {});
+  }
+
+  if (cols.has("body")) {
+    await pool.query(`
+      UPDATE direct_messages
+      SET text = body
+      WHERE (text IS NULL OR text = '')
+        AND body IS NOT NULL;
+    `);
+    await pool.query(`
+      ALTER TABLE direct_messages ALTER COLUMN body DROP NOT NULL;
+    `).catch(() => {});
+  }
+
+  if (cols.has("content")) {
+    await pool.query(`
+      UPDATE direct_messages
+      SET text = content
+      WHERE (text IS NULL OR text = '')
+        AND content IS NOT NULL;
+    `);
+    await pool.query(`
+      ALTER TABLE direct_messages ALTER COLUMN content DROP NOT NULL;
+    `).catch(() => {});
+  }
+
+  await pool.query(`
+    UPDATE direct_messages
+    SET sender_username = LOWER(TRIM(sender_username))
+    WHERE sender_username IS NOT NULL;
+  `);
+
+  await pool.query(`
+    UPDATE direct_messages
+    SET recipient_username = LOWER(TRIM(recipient_username))
+    WHERE recipient_username IS NOT NULL;
+  `);
+
+  await pool.query(`
+    UPDATE direct_messages
+    SET is_read = FALSE
+    WHERE is_read IS NULL;
+  `);
+}
+
 async function initDatabase() {
   await pool.query(`
     CREATE TABLE IF NOT EXISTS users (
@@ -61,18 +161,6 @@ async function initDatabase() {
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
 
-    CREATE TABLE IF NOT EXISTS direct_messages (
-      id SERIAL PRIMARY KEY,
-      sender_username TEXT NOT NULL,
-      recipient_username TEXT NOT NULL,
-      text TEXT NOT NULL,
-      is_read BOOLEAN DEFAULT FALSE,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    );
-
-    ALTER TABLE direct_messages
-      ADD COLUMN IF NOT EXISTS is_read BOOLEAN DEFAULT FALSE;
-
     CREATE TABLE IF NOT EXISTS push_subscriptions (
       id SERIAL PRIMARY KEY,
       username TEXT NOT NULL,
@@ -89,6 +177,8 @@ async function initDatabase() {
       UNIQUE (blocker_username, blocked_username)
     );
   `);
+
+  await alignDirectMessagesSchema();
 }
 
 function authMiddleware(req, res, next) {
@@ -407,7 +497,7 @@ app.get("/dm/conversations", authMiddleware, async (req, res) => {
       `SELECT
          peer,
          MAX(id) AS last_message_id,
-         COUNT(*) FILTER (WHERE recipient_username = $1 AND sender_username = peer AND is_read = FALSE) AS unread_count
+         COUNT(*) FILTER (WHERE recipient_username = $1 AND sender_username = peer AND COALESCE(is_read, FALSE) = FALSE) AS unread_count
        FROM (
          SELECT
            id,
@@ -418,9 +508,11 @@ app.get("/dm/conversations", authMiddleware, async (req, res) => {
          FROM direct_messages
          WHERE sender_username = $1 OR recipient_username = $1
        ) sub
-       WHERE peer NOT IN (
-         SELECT blocked_username FROM blocked_users WHERE blocker_username = $1
-       )
+       WHERE peer IS NOT NULL
+         AND peer <> ''
+         AND peer NOT IN (
+           SELECT blocked_username FROM blocked_users WHERE blocker_username = $1
+         )
        GROUP BY peer
        ORDER BY last_message_id DESC`,
       [me]
@@ -445,11 +537,11 @@ app.get("/dm/:peer", authMiddleware, async (req, res) => {
   try {
     await pool.query(
       `UPDATE direct_messages SET is_read = TRUE
-       WHERE sender_username = $1 AND recipient_username = $2 AND is_read = FALSE`,
+       WHERE sender_username = $1 AND recipient_username = $2 AND COALESCE(is_read, FALSE) = FALSE`,
       [peer, me]
     );
     const q = await pool.query(
-      `SELECT id, sender_username, recipient_username, text, is_read, created_at
+      `SELECT id, sender_username, recipient_username, text, COALESCE(is_read, FALSE) AS is_read, created_at
        FROM direct_messages
        WHERE (sender_username = $1 AND recipient_username = $2)
           OR (sender_username = $2 AND recipient_username = $1)
@@ -495,7 +587,7 @@ app.post("/dm/:recipient", authMiddleware, async (req, res) => {
     const ins = await pool.query(
       `INSERT INTO direct_messages (sender_username, recipient_username, text, is_read)
        VALUES ($1, $2, $3, FALSE)
-       RETURNING id, sender_username, recipient_username, text, is_read, created_at`,
+       RETURNING id, sender_username, recipient_username, text, COALESCE(is_read, FALSE) AS is_read, created_at`,
       [sender, recipient, text]
     );
 
