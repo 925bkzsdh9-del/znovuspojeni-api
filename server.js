@@ -169,6 +169,42 @@ async function sendPushToUser(targetUsername, payload) {
   }
 }
 
+async function getConversationsForUser(me) {
+  const { rows } = await pool.query(
+    `WITH partners AS (
+       SELECT DISTINCT CASE
+         WHEN sender_username = $1 THEN recipient_username
+         ELSE sender_username
+       END AS username
+       FROM direct_messages
+       WHERE sender_username = $1 OR recipient_username = $1
+     )
+     SELECT
+       p.username,
+       COUNT(dm.id)::int AS message_count,
+       COUNT(dm.id) FILTER (WHERE dm.sender_username = p.username AND dm.recipient_username = $1)::int AS received_count,
+       COUNT(dm.id) FILTER (WHERE dm.sender_username = p.username AND dm.recipient_username = $1 AND dm.is_read = FALSE)::int AS unread_count,
+       MAX(dm.id)::int AS last_message_id
+     FROM partners p
+     LEFT JOIN direct_messages dm
+       ON (dm.sender_username = $1 AND dm.recipient_username = p.username)
+       OR (dm.sender_username = p.username AND dm.recipient_username = $1)
+     WHERE p.username <> $1
+     GROUP BY p.username
+     ORDER BY unread_count DESC, last_message_id DESC NULLS LAST, p.username ASC`,
+    [me]
+  );
+
+  return rows.map((r) => ({
+    username: r.username,
+    messageCount: Number(r.message_count || 0),
+    receivedCount: Number(r.received_count || 0),
+    unreadCount: Number(r.unread_count || 0),
+    unread_count: Number(r.unread_count || 0),
+    last_message_id: r.last_message_id ? Number(r.last_message_id) : null,
+  }));
+}
+
 app.get("/health", async (_req, res) => {
   try {
     await pool.query("SELECT 1");
@@ -398,43 +434,75 @@ app.delete("/replies/:id", requireAuth, async (req, res) => {
 });
 
 // --- DIRECT MESSAGES ---
+app.get("/dm/conversations", requireAuth, async (req, res) => {
+  try {
+    const conversations = await getConversationsForUser(req.user.username);
+    return res.json({ conversations });
+  } catch (err) {
+    console.error("GET /dm/conversations error:", err);
+    return res.status(500).json({ error: "Nepodařilo se načíst přehled zpráv." });
+  }
+});
+
 app.get("/dm/inbox", requireAuth, async (req, res) => {
   try {
-    const me = req.user.username;
-    const { rows } = await pool.query(
-      `WITH partners AS (
-         SELECT DISTINCT CASE
-           WHEN sender_username = $1 THEN recipient_username
-           ELSE sender_username
-         END AS username
-         FROM direct_messages
-         WHERE sender_username = $1 OR recipient_username = $1
-       )
-       SELECT
-         p.username,
-         COUNT(dm.id)::int AS message_count,
-         COUNT(dm.id) FILTER (WHERE dm.sender_username = p.username AND dm.recipient_username = $1)::int AS received_count,
-         COUNT(dm.id) FILTER (WHERE dm.sender_username = p.username AND dm.recipient_username = $1 AND dm.is_read = FALSE)::int AS unread_count
-       FROM partners p
-       LEFT JOIN direct_messages dm
-         ON (dm.sender_username = $1 AND dm.recipient_username = p.username)
-         OR (dm.sender_username = p.username AND dm.recipient_username = $1)
-       WHERE p.username <> $1
-       GROUP BY p.username
-       ORDER BY unread_count DESC, p.username ASC`,
-      [me]
-    );
-
-    const conversations = rows.map((r) => ({
-      username: r.username,
-      messageCount: Number(r.message_count || 0),
-      receivedCount: Number(r.received_count || 0),
-      unreadCount: Number(r.unread_count || 0),
-    }));
+    const conversations = await getConversationsForUser(req.user.username);
     return res.json({ conversations });
   } catch (err) {
     console.error("GET /dm/inbox error:", err);
     return res.status(500).json({ error: "Nepodařilo se načíst přehled zpráv." });
+  }
+});
+
+app.delete("/dm/message/:id", requireAuth, async (req, res) => {
+  try {
+    const msgId = Number(req.params.id);
+    if (!Number.isInteger(msgId) || msgId <= 0) {
+      return res.status(400).json({ error: "Neplatné ID zprávy." });
+    }
+
+    const { rows } = await pool.query(
+      "SELECT id, sender_username, recipient_username FROM direct_messages WHERE id = $1",
+      [msgId]
+    );
+    if (!rows.length) {
+      return res.status(404).json({ error: "Zpráva nebyla nalezena." });
+    }
+
+    const msg = rows[0];
+    const isParticipant =
+      String(msg.sender_username).toLowerCase() === req.user.username ||
+      String(msg.recipient_username).toLowerCase() === req.user.username;
+    if (!isParticipant && !req.user.isAdmin) {
+      return res.status(403).json({ error: "Nemáš oprávnění smazat tuto zprávu." });
+    }
+
+    await pool.query("DELETE FROM direct_messages WHERE id = $1", [msgId]);
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error("DELETE /dm/message/:id error:", err);
+    return res.status(500).json({ error: "Nepodařilo se smazat zprávu." });
+  }
+});
+
+app.delete("/dm/conversation/:partner", requireAuth, async (req, res) => {
+  try {
+    const me = req.user.username;
+    const partner = String(req.params.partner || "").trim().toLowerCase();
+    if (!partner) {
+      return res.status(400).json({ error: "Chybí uživatelské jméno." });
+    }
+
+    await pool.query(
+      `DELETE FROM direct_messages
+       WHERE (sender_username = $1 AND recipient_username = $2)
+          OR (sender_username = $2 AND recipient_username = $1)`,
+      [me, partner]
+    );
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error("DELETE /dm/conversation/:partner error:", err);
+    return res.status(500).json({ error: "Nepodařilo se smazat konverzaci." });
   }
 });
 
@@ -503,37 +571,6 @@ app.post("/dm/:recipient", requireAuth, async (req, res) => {
   } catch (err) {
     console.error("POST /dm/:recipient error:", err);
     return res.status(500).json({ error: "Nepodařilo se odeslat zprávu." });
-  }
-});
-
-app.delete("/dm/message/:id", requireAuth, async (req, res) => {
-  try {
-    const msgId = Number(req.params.id);
-    if (!Number.isInteger(msgId) || msgId <= 0) {
-      return res.status(400).json({ error: "Neplatné ID zprávy." });
-    }
-
-    const { rows } = await pool.query(
-      "SELECT id, sender_username, recipient_username FROM direct_messages WHERE id = $1",
-      [msgId]
-    );
-    if (!rows.length) {
-      return res.status(404).json({ error: "Zpráva nebyla nalezena." });
-    }
-
-    const msg = rows[0];
-    const isParticipant =
-      String(msg.sender_username).toLowerCase() === req.user.username ||
-      String(msg.recipient_username).toLowerCase() === req.user.username;
-    if (!isParticipant && !req.user.isAdmin) {
-      return res.status(403).json({ error: "Nemáš oprávnění smazat tuto zprávu." });
-    }
-
-    await pool.query("DELETE FROM direct_messages WHERE id = $1", [msgId]);
-    return res.json({ ok: true });
-  } catch (err) {
-    console.error("DELETE /dm/message/:id error:", err);
-    return res.status(500).json({ error: "Nepodařilo se smazat zprávu." });
   }
 });
 
