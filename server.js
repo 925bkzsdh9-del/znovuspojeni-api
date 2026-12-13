@@ -10,9 +10,9 @@ const PORT = process.env.PORT || 3000;
 const DATABASE_URL = process.env.DATABASE_URL || "";
 const JWT_SECRET = process.env.JWT_SECRET || "znovuspojeni_dev_secret_change_me";
 const ADMIN_USERNAME = String(process.env.ADMIN_USERNAME || "").trim().toLowerCase();
-const VAPID_PUBLIC_KEY = process.env.VAPID_PUBLIC_KEY || "";
-const VAPID_PRIVATE_KEY = process.env.VAPID_PRIVATE_KEY || "";
-const VAPID_SUBJECT = process.env.VAPID_SUBJECT || "mailto:admin@znovuspojeni.cz";
+const VAPID_PUBLIC_KEY = String(process.env.VAPID_PUBLIC_KEY || "").trim();
+const VAPID_PRIVATE_KEY = String(process.env.VAPID_PRIVATE_KEY || "").trim();
+const VAPID_SUBJECT = String(process.env.VAPID_SUBJECT || "mailto:admin@znovuspojeni.cz").trim();
 
 if (VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) {
   webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
@@ -156,7 +156,7 @@ async function sendPushToUser(targetUsername, payload) {
             `sendPushToUser: selhalo odeslání pro '${user}' (sub id=${row.id}, status=${statusCode}):`,
             err && err.message ? err.message : err
           );
-          if (statusCode === 404 || statusCode === 410) {
+          if (statusCode === 403 || statusCode === 404 || statusCode === 410) {
             await pool
               .query("DELETE FROM push_subscriptions WHERE id = $1", [row.id])
               .catch(() => {});
