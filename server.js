@@ -6,12 +6,10 @@ const jwt = require("jsonwebtoken");
 const webpush = require("web-push");
 
 const app = express();
-
 const PORT = process.env.PORT || 3000;
 const DATABASE_URL = process.env.DATABASE_URL || "";
 const JWT_SECRET = process.env.JWT_SECRET || "znovuspojeni_dev_secret_change_me";
 const ADMIN_USERNAME = String(process.env.ADMIN_USERNAME || "").trim().toLowerCase();
-
 const VAPID_PUBLIC_KEY = process.env.VAPID_PUBLIC_KEY || "";
 const VAPID_PRIVATE_KEY = process.env.VAPID_PRIVATE_KEY || "";
 const VAPID_SUBJECT = process.env.VAPID_SUBJECT || "mailto:admin@znovuspojeni.cz";
@@ -44,7 +42,6 @@ async function initDatabase() {
       is_admin BOOLEAN NOT NULL DEFAULT FALSE,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
-
     ALTER TABLE users
       ADD COLUMN IF NOT EXISTS is_admin BOOLEAN NOT NULL DEFAULT FALSE,
       ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
@@ -77,18 +74,14 @@ async function initDatabase() {
       is_read BOOLEAN NOT NULL DEFAULT FALSE,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
-
     ALTER TABLE direct_messages
       ADD COLUMN IF NOT EXISTS sender_username TEXT,
       ADD COLUMN IF NOT EXISTS recipient_username TEXT,
+      ADD COLUMN IF NOT EXISTS text TEXT,
       ADD COLUMN IF NOT EXISTS is_read BOOLEAN NOT NULL DEFAULT FALSE,
       ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
-
-    CREATE INDEX IF NOT EXISTS idx_dm_recipient_read
-      ON direct_messages (recipient_username, is_read);
-
-    CREATE INDEX IF NOT EXISTS idx_dm_pair
-      ON direct_messages (sender_username, recipient_username);
+    CREATE INDEX IF NOT EXISTS idx_dm_recipient_read ON direct_messages (recipient_username, is_read);
+    CREATE INDEX IF NOT EXISTS idx_dm_pair ON direct_messages (sender_username, recipient_username);
 
     CREATE TABLE IF NOT EXISTS push_subscriptions (
       id SERIAL PRIMARY KEY,
@@ -98,9 +91,7 @@ async function initDatabase() {
       auth TEXT NOT NULL,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
-
-    CREATE INDEX IF NOT EXISTS idx_push_subscriptions_username
-      ON push_subscriptions (username);
+    CREATE INDEX IF NOT EXISTS idx_push_subscriptions_username ON push_subscriptions (username);
   `);
 }
 
@@ -110,7 +101,6 @@ function requireAuth(req, res, next) {
   if (parts.length !== 2 || parts[0] !== "Bearer" || !parts[1]) {
     return res.status(401).json({ error: "Chybí přihlašovací token." });
   }
-
   try {
     const payload = jwt.verify(parts[1], JWT_SECRET);
     const username = String(payload.username || "").trim().toLowerCase();
@@ -128,7 +118,11 @@ function requireAuth(req, res, next) {
 }
 
 async function sendPushToUser(targetUsername, payload) {
-  if (!VAPID_PUBLIC_KEY || !VAPID_PRIVATE_KEY) return;
+  if (!VAPID_PUBLIC_KEY || !VAPID_PRIVATE_KEY) {
+    console.warn("sendPushToUser: chybí VAPID klíče na serveru.");
+    return;
+  }
+
   const user = String(targetUsername || "").trim().toLowerCase();
   if (!user) return;
 
@@ -137,6 +131,8 @@ async function sendPushToUser(targetUsername, payload) {
       "SELECT id, endpoint, p256dh, auth FROM push_subscriptions WHERE username = $1",
       [user]
     );
+
+    console.log(`sendPushToUser: pro uživatele '${user}' nalezeno odběrů: ${rows.length}`);
     if (!rows.length) return;
 
     const bodyStr = JSON.stringify(payload);
@@ -150,18 +146,26 @@ async function sendPushToUser(targetUsername, payload) {
             auth: row.auth,
           },
         };
+
         try {
           await webpush.sendNotification(subscription, bodyStr);
+          console.log(`sendPushToUser: push odeslán (sub id=${row.id}) pro '${user}'`);
         } catch (err) {
           const statusCode = err && err.statusCode;
+          console.error(
+            `sendPushToUser: selhalo odeslání pro '${user}' (sub id=${row.id}, status=${statusCode}):`,
+            err && err.message ? err.message : err
+          );
           if (statusCode === 404 || statusCode === 410) {
-            await pool.query("DELETE FROM push_subscriptions WHERE id = $1", [row.id]).catch(() => {});
+            await pool
+              .query("DELETE FROM push_subscriptions WHERE id = $1", [row.id])
+              .catch(() => {});
           }
         }
       })
     );
   } catch (err) {
-    console.error("sendPushToUser error:", err);
+    console.error("sendPushToUser DB error:", err);
   }
 }
 
@@ -221,6 +225,7 @@ app.post("/auth/login", async (req, res) => {
       "SELECT id, username, password_hash, is_admin FROM users WHERE username = $1",
       [username]
     );
+
     if (!rows.length) {
       return res.status(401).json({ error: "Neplatné přihlašovací údaje." });
     }
@@ -244,11 +249,7 @@ app.post("/auth/login", async (req, res) => {
 app.get("/posts", requireAuth, async (_req, res) => {
   try {
     const { rows } = await pool.query(
-      `
-      SELECT id, author_username, city, place, event_date, event_time, person_desc, message, created_at
-      FROM posts
-      ORDER BY id DESC
-      `
+      "SELECT id, author_username, city, place, event_date, event_time, person_desc, message, created_at FROM posts ORDER BY id DESC"
     );
     return res.json({ posts: rows });
   } catch (err) {
@@ -271,14 +272,11 @@ app.post("/posts", requireAuth, async (req, res) => {
     }
 
     const { rows } = await pool.query(
-      `
-      INSERT INTO posts (author_username, city, place, event_date, event_time, person_desc, message)
-      VALUES ($1, $2, $3, $4, $5, $6, $7)
-      RETURNING id, author_username, city, place, event_date, event_time, person_desc, message, created_at
-      `,
+      `INSERT INTO posts (author_username, city, place, event_date, event_time, person_desc, message)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       RETURNING id, author_username, city, place, event_date, event_time, person_desc, message, created_at`,
       [req.user.username, city, place, eventDate, eventTime, personDesc, message]
     );
-
     return res.status(201).json({ post: rows[0] });
   } catch (err) {
     console.error("POST /posts error:", err);
@@ -319,12 +317,7 @@ app.get("/posts/:id/replies", requireAuth, async (req, res) => {
     }
 
     const { rows } = await pool.query(
-      `
-      SELECT id, post_id, author_username, text, created_at
-      FROM replies
-      WHERE post_id = $1
-      ORDER BY id ASC
-      `,
+      "SELECT id, post_id, author_username, text, created_at FROM replies WHERE post_id = $1 ORDER BY id ASC",
       [postId]
     );
     return res.json({ replies: rows });
@@ -356,11 +349,9 @@ app.post("/posts/:id/replies", requireAuth, async (req, res) => {
 
     const post = postRes.rows[0];
     const { rows } = await pool.query(
-      `
-      INSERT INTO replies (post_id, author_username, text)
-      VALUES ($1, $2, $3)
-      RETURNING id, post_id, author_username, text, created_at
-      `,
+      `INSERT INTO replies (post_id, author_username, text)
+       VALUES ($1, $2, $3)
+       RETURNING id, post_id, author_username, text, created_at`,
       [postId, req.user.username, text]
     );
 
@@ -368,7 +359,7 @@ app.post("/posts/:id/replies", requireAuth, async (req, res) => {
     const replyAuthorLower = String(req.user.username || "").trim().toLowerCase();
     if (postAuthorLower && replyAuthorLower && postAuthorLower !== replyAuthorLower) {
       await sendPushToUser(postAuthorLower, {
-        title: "ZnovuSpojení — Nová reakce",
+        title: "ZnovuSpojení – Nová reakce",
         body: `Nová reakce od ${replyAuthorLower} u vzkazu (${post.city} · ${post.place}).`,
         url: "./#mine",
       });
@@ -411,29 +402,26 @@ app.get("/dm/inbox", requireAuth, async (req, res) => {
   try {
     const me = req.user.username;
     const { rows } = await pool.query(
-      `
-      WITH partners AS (
-        SELECT DISTINCT
-          CASE
-            WHEN sender_username = $1 THEN recipient_username
-            ELSE sender_username
-          END AS username
-        FROM direct_messages
-        WHERE sender_username = $1 OR recipient_username = $1
-      )
-      SELECT
-        p.username,
-        COUNT(dm.id)::int AS message_count,
-        COUNT(dm.id) FILTER (WHERE dm.sender_username = p.username AND dm.recipient_username = $1)::int AS received_count,
-        COUNT(dm.id) FILTER (WHERE dm.sender_username = p.username AND dm.recipient_username = $1 AND dm.is_read = FALSE)::int AS unread_count
-      FROM partners p
-      LEFT JOIN direct_messages dm
-        ON (dm.sender_username = $1 AND dm.recipient_username = p.username)
-        OR (dm.sender_username = p.username AND dm.recipient_username = $1)
-      WHERE p.username <> $1
-      GROUP BY p.username
-      ORDER BY unread_count DESC, p.username ASC
-      `,
+      `WITH partners AS (
+         SELECT DISTINCT CASE
+           WHEN sender_username = $1 THEN recipient_username
+           ELSE sender_username
+         END AS username
+         FROM direct_messages
+         WHERE sender_username = $1 OR recipient_username = $1
+       )
+       SELECT
+         p.username,
+         COUNT(dm.id)::int AS message_count,
+         COUNT(dm.id) FILTER (WHERE dm.sender_username = p.username AND dm.recipient_username = $1)::int AS received_count,
+         COUNT(dm.id) FILTER (WHERE dm.sender_username = p.username AND dm.recipient_username = $1 AND dm.is_read = FALSE)::int AS unread_count
+       FROM partners p
+       LEFT JOIN direct_messages dm
+         ON (dm.sender_username = $1 AND dm.recipient_username = p.username)
+         OR (dm.sender_username = p.username AND dm.recipient_username = $1)
+       WHERE p.username <> $1
+       GROUP BY p.username
+       ORDER BY unread_count DESC, p.username ASC`,
       [me]
     );
 
@@ -443,7 +431,6 @@ app.get("/dm/inbox", requireAuth, async (req, res) => {
       receivedCount: Number(r.received_count || 0),
       unreadCount: Number(r.unread_count || 0),
     }));
-
     return res.json({ conversations });
   } catch (err) {
     console.error("GET /dm/inbox error:", err);
@@ -460,25 +447,18 @@ app.get("/dm/:partner", requireAuth, async (req, res) => {
     }
 
     await pool.query(
-      `
-      UPDATE direct_messages
-      SET is_read = TRUE
-      WHERE sender_username = $1 AND recipient_username = $2 AND is_read = FALSE
-      `,
+      "UPDATE direct_messages SET is_read = TRUE WHERE sender_username = $1 AND recipient_username = $2 AND is_read = FALSE",
       [partner, me]
     );
 
     const { rows } = await pool.query(
-      `
-      SELECT id, sender_username, recipient_username, text, is_read, created_at
-      FROM direct_messages
-      WHERE (sender_username = $1 AND recipient_username = $2)
-         OR (sender_username = $2 AND recipient_username = $1)
-      ORDER BY id ASC
-      `,
+      `SELECT id, sender_username, recipient_username, text, is_read, created_at
+       FROM direct_messages
+       WHERE (sender_username = $1 AND recipient_username = $2)
+          OR (sender_username = $2 AND recipient_username = $1)
+       ORDER BY id ASC`,
       [me, partner]
     );
-
     return res.json({ messages: rows });
   } catch (err) {
     console.error("GET /dm/:partner error:", err);
@@ -505,17 +485,15 @@ app.post("/dm/:recipient", requireAuth, async (req, res) => {
     }
 
     const { rows } = await pool.query(
-      `
-      INSERT INTO direct_messages (sender_username, recipient_username, text, is_read)
-      VALUES ($1, $2, $3, FALSE)
-      RETURNING id, sender_username, recipient_username, text, is_read, created_at
-      `,
+      `INSERT INTO direct_messages (sender_username, recipient_username, text, is_read)
+       VALUES ($1, $2, $3, FALSE)
+       RETURNING id, sender_username, recipient_username, text, is_read, created_at`,
       [senderLower, recipientLower, text]
     );
 
     if (recipientLower !== senderLower) {
       await sendPushToUser(recipientLower, {
-        title: "ZnovuSpojení — Nová zpráva",
+        title: "ZnovuSpojení – Nová zpráva",
         body: `Nová soukromá zpráva od uživatele ${senderLower}.`,
         url: "./#dm",
       });
@@ -547,7 +525,6 @@ app.delete("/dm/message/:id", requireAuth, async (req, res) => {
     const isParticipant =
       String(msg.sender_username).toLowerCase() === req.user.username ||
       String(msg.recipient_username).toLowerCase() === req.user.username;
-
     if (!isParticipant && !req.user.isAdmin) {
       return res.status(403).json({ error: "Nemáš oprávnění smazat tuto zprávu." });
     }
@@ -569,14 +546,11 @@ app.delete("/dm/:partner", requireAuth, async (req, res) => {
     }
 
     await pool.query(
-      `
-      DELETE FROM direct_messages
-      WHERE (sender_username = $1 AND recipient_username = $2)
-         OR (sender_username = $2 AND recipient_username = $1)
-      `,
+      `DELETE FROM direct_messages
+       WHERE (sender_username = $1 AND recipient_username = $2)
+          OR (sender_username = $2 AND recipient_username = $1)`,
       [me, partner]
     );
-
     return res.json({ ok: true });
   } catch (err) {
     console.error("DELETE /dm/:partner error:", err);
@@ -598,18 +572,17 @@ app.post("/push/subscribe", requireAuth, async (req, res) => {
     }
 
     await pool.query(
-      `
-      INSERT INTO push_subscriptions (username, endpoint, p256dh, auth)
-      VALUES ($1, $2, $3, $4)
-      ON CONFLICT (endpoint) DO UPDATE
-        SET username = EXCLUDED.username,
-            p256dh = EXCLUDED.p256dh,
-            auth = EXCLUDED.auth,
-            created_at = NOW()
-      `,
+      `INSERT INTO push_subscriptions (username, endpoint, p256dh, auth)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (endpoint) DO UPDATE
+         SET username = EXCLUDED.username,
+             p256dh = EXCLUDED.p256dh,
+             auth = EXCLUDED.auth,
+             created_at = NOW()`,
       [username, endpoint, p256dh, auth]
     );
 
+    console.log(`POST /push/subscribe: uložen odběr pro '${username}'`);
     return res.json({ ok: true });
   } catch (err) {
     console.error("POST /push/subscribe error:", err);
