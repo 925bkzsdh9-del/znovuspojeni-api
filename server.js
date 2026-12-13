@@ -169,10 +169,7 @@ async function alignPushSubscriptionsSchema() {
     if (cols.has(legacyCol)) {
       await pool.query(`
         UPDATE push_subscriptions
-        SET subscription_json = CASE
-          WHEN pg_typeof(${legacyCol})::text IN ('json', 'jsonb') THEN ${legacyCol}::text
-          ELSE ${legacyCol}::text
-        END
+        SET subscription_json = ${legacyCol}::text
         WHERE (subscription_json IS NULL OR subscription_json = '')
           AND ${legacyCol} IS NOT NULL;
       `).catch(() => {});
@@ -180,6 +177,36 @@ async function alignPushSubscriptionsSchema() {
         ALTER TABLE push_subscriptions ALTER COLUMN ${legacyCol} DROP NOT NULL;
       `).catch(() => {});
     }
+  }
+
+  if (cols.has("p256dh")) {
+    await pool.query(`
+      UPDATE push_subscriptions
+      SET p256dh = COALESCE(
+        NULLIF(TRIM(p256dh), ''),
+        NULLIF(TRIM(subscription_json::jsonb #>> '{keys,p256dh}'), ''),
+        ''
+      )
+      WHERE p256dh IS NULL OR TRIM(p256dh) = '';
+    `).catch(() => {});
+    await pool.query(`
+      ALTER TABLE push_subscriptions ALTER COLUMN p256dh DROP NOT NULL;
+    `).catch(() => {});
+  }
+
+  if (cols.has("auth")) {
+    await pool.query(`
+      UPDATE push_subscriptions
+      SET auth = COALESCE(
+        NULLIF(TRIM(auth), ''),
+        NULLIF(TRIM(subscription_json::jsonb #>> '{keys,auth}'), ''),
+        ''
+      )
+      WHERE auth IS NULL OR TRIM(auth) = '';
+    `).catch(() => {});
+    await pool.query(`
+      ALTER TABLE push_subscriptions ALTER COLUMN auth DROP NOT NULL;
+    `).catch(() => {});
   }
 
   await pool.query(`
@@ -717,14 +744,33 @@ app.post("/push/subscribe", authMiddleware, async (req, res) => {
     return res.status(400).json({ error: "Neplatný push odběr." });
   }
   try {
-    await pool.query(
-      `INSERT INTO push_subscriptions (username, endpoint, subscription_json)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (endpoint) DO UPDATE
-         SET username = EXCLUDED.username,
-             subscription_json = EXCLUDED.subscription_json`,
-      [req.user.username, sub.endpoint, JSON.stringify(sub)]
-    );
+    const cols = await getTableColumns("push_subscriptions");
+    const subJsonStr = JSON.stringify(sub);
+    const p256dh = sub.keys && sub.keys.p256dh ? String(sub.keys.p256dh) : "";
+    const authKey = sub.keys && sub.keys.auth ? String(sub.keys.auth) : "";
+
+    if (cols.has("p256dh") && cols.has("auth")) {
+      await pool.query(
+        `INSERT INTO push_subscriptions (username, endpoint, subscription_json, p256dh, auth)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (endpoint) DO UPDATE
+           SET username = EXCLUDED.username,
+               subscription_json = EXCLUDED.subscription_json,
+               p256dh = EXCLUDED.p256dh,
+               auth = EXCLUDED.auth`,
+        [req.user.username, sub.endpoint, subJsonStr, p256dh, authKey]
+      );
+    } else {
+      await pool.query(
+        `INSERT INTO push_subscriptions (username, endpoint, subscription_json)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (endpoint) DO UPDATE
+           SET username = EXCLUDED.username,
+               subscription_json = EXCLUDED.subscription_json`,
+        [req.user.username, sub.endpoint, subJsonStr]
+      );
+    }
+
     console.log(`POST /push/subscribe: uložen odběr pro '${req.user.username}'`);
     return res.status(201).json({ ok: true });
   } catch (err) {
