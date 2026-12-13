@@ -132,6 +132,74 @@ async function alignDirectMessagesSchema() {
   `);
 }
 
+async function alignPushSubscriptionsSchema() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS push_subscriptions (
+      id SERIAL PRIMARY KEY,
+      username TEXT NOT NULL,
+      endpoint TEXT UNIQUE NOT NULL,
+      subscription_json TEXT NOT NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+  `);
+
+  await pool.query(`
+    ALTER TABLE push_subscriptions
+      ADD COLUMN IF NOT EXISTS username TEXT,
+      ADD COLUMN IF NOT EXISTS endpoint TEXT,
+      ADD COLUMN IF NOT EXISTS subscription_json TEXT,
+      ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
+  `);
+
+  const cols = await getTableColumns("push_subscriptions");
+
+  if (cols.has("user_username")) {
+    await pool.query(`
+      UPDATE push_subscriptions
+      SET username = LOWER(TRIM(user_username))
+      WHERE (username IS NULL OR username = '')
+        AND user_username IS NOT NULL;
+    `);
+    await pool.query(`
+      ALTER TABLE push_subscriptions ALTER COLUMN user_username DROP NOT NULL;
+    `).catch(() => {});
+  }
+
+  for (const legacyCol of ["subscription", "subscription_data", "data", "payload"]) {
+    if (cols.has(legacyCol)) {
+      await pool.query(`
+        UPDATE push_subscriptions
+        SET subscription_json = CASE
+          WHEN pg_typeof(${legacyCol})::text IN ('json', 'jsonb') THEN ${legacyCol}::text
+          ELSE ${legacyCol}::text
+        END
+        WHERE (subscription_json IS NULL OR subscription_json = '')
+          AND ${legacyCol} IS NOT NULL;
+      `).catch(() => {});
+      await pool.query(`
+        ALTER TABLE push_subscriptions ALTER COLUMN ${legacyCol} DROP NOT NULL;
+      `).catch(() => {});
+    }
+  }
+
+  await pool.query(`
+    UPDATE push_subscriptions
+    SET endpoint = COALESCE(
+      NULLIF(TRIM(endpoint), ''),
+      (subscription_json::jsonb ->> 'endpoint')
+    )
+    WHERE (endpoint IS NULL OR TRIM(endpoint) = '')
+      AND subscription_json IS NOT NULL
+      AND subscription_json <> '';
+  `).catch(() => {});
+
+  await pool.query(`
+    UPDATE push_subscriptions
+    SET username = LOWER(TRIM(username))
+    WHERE username IS NOT NULL;
+  `);
+}
+
 async function initDatabase() {
   await pool.query(`
     CREATE TABLE IF NOT EXISTS users (
@@ -161,14 +229,6 @@ async function initDatabase() {
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
 
-    CREATE TABLE IF NOT EXISTS push_subscriptions (
-      id SERIAL PRIMARY KEY,
-      username TEXT NOT NULL,
-      endpoint TEXT UNIQUE NOT NULL,
-      subscription_json TEXT NOT NULL,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    );
-
     CREATE TABLE IF NOT EXISTS blocked_users (
       id SERIAL PRIMARY KEY,
       blocker_username TEXT NOT NULL,
@@ -179,6 +239,7 @@ async function initDatabase() {
   `);
 
   await alignDirectMessagesSchema();
+  await alignPushSubscriptionsSchema();
 }
 
 function authMiddleware(req, res, next) {
@@ -218,36 +279,42 @@ async function sendPushToUser(targetUsername, payload) {
   const user = String(targetUsername || "").trim().toLowerCase();
   if (!user || !VAPID_PUBLIC_KEY || !VAPID_PRIVATE_KEY) return;
 
-  const subsRes = await pool.query(
-    `SELECT id, endpoint, subscription_json FROM push_subscriptions WHERE username = $1`,
-    [user]
-  );
-  console.log(`sendPushToUser: pro uživatele '${user}' nalezeno odběrů: ${subsRes.rowCount}`);
-  if (!subsRes.rowCount) return;
+  try {
+    const subsRes = await pool.query(
+      `SELECT id, endpoint, subscription_json FROM push_subscriptions WHERE username = $1`,
+      [user]
+    );
+    console.log(`sendPushToUser: pro uživatele '${user}' nalezeno odběrů: ${subsRes.rowCount}`);
+    if (!subsRes.rowCount) return;
 
-  const bodyStr = JSON.stringify(payload);
+    const bodyStr = JSON.stringify(payload);
 
-  for (const row of subsRes.rows) {
-    let subObj = null;
-    try {
-      subObj = JSON.parse(row.subscription_json);
-    } catch {
-      subObj = null;
-    }
-    if (!subObj || !subObj.endpoint) continue;
+    for (const row of subsRes.rows) {
+      let subObj = null;
+      try {
+        subObj = typeof row.subscription_json === "string"
+          ? JSON.parse(row.subscription_json)
+          : row.subscription_json;
+      } catch {
+        subObj = null;
+      }
+      if (!subObj || !subObj.endpoint) continue;
 
-    try {
-      await webpush.sendNotification(subObj, bodyStr);
-      console.log(`sendPushToUser: push odeslán pro '${user}' (sub id=${row.id})`);
-    } catch (err) {
-      const status = err && err.statusCode ? err.statusCode : 0;
-      console.error(
-        `sendPushToUser: selhalo odeslání pro '${user}' (sub id=${row.id}, status=${status}): ${err && err.message ? err.message : err}`
-      );
-      if (status === 403 || status === 404 || status === 410) {
-        await pool.query(`DELETE FROM push_subscriptions WHERE id = $1`, [row.id]).catch(() => {});
+      try {
+        await webpush.sendNotification(subObj, bodyStr);
+        console.log(`sendPushToUser: push odeslán pro '${user}' (sub id=${row.id})`);
+      } catch (err) {
+        const status = err && err.statusCode ? err.statusCode : 0;
+        console.error(
+          `sendPushToUser: selhalo odeslání pro '${user}' (sub id=${row.id}, status=${status}): ${err && err.message ? err.message : err}`
+        );
+        if (status === 403 || status === 404 || status === 410) {
+          await pool.query(`DELETE FROM push_subscriptions WHERE id = $1`, [row.id]).catch(() => {});
+        }
       }
     }
+  } catch (err) {
+    console.error(`sendPushToUser: chyba dotazu pro '${user}':`, err && err.message ? err.message : err);
   }
 }
 
