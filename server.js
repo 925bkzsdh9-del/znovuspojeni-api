@@ -779,6 +779,28 @@ app.post("/push/subscribe", authMiddleware, async (req, res) => {
   }
 });
 
+app.post("/push/unsubscribe", authMiddleware, async (req, res) => {
+  const endpoint = req.body && req.body.endpoint ? String(req.body.endpoint).trim() : "";
+  try {
+    if (endpoint) {
+      await pool.query(
+        `DELETE FROM push_subscriptions WHERE username = $1 AND endpoint = $2`,
+        [req.user.username, endpoint]
+      );
+    } else {
+      await pool.query(
+        `DELETE FROM push_subscriptions WHERE username = $1`,
+        [req.user.username]
+      );
+    }
+    console.log(`POST /push/unsubscribe: odebrán push odběr pro '${req.user.username}'`);
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error("POST /push/unsubscribe:", err);
+    return res.status(500).json({ error: "Chyba při rušení push odběru." });
+  }
+});
+
 initDatabase()
   .then(() => {
     app.listen(PORT, () => {
