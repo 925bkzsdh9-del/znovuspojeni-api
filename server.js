@@ -70,6 +70,9 @@ async function initDatabase() {
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
 
+    ALTER TABLE direct_messages
+      ADD COLUMN IF NOT EXISTS is_read BOOLEAN DEFAULT FALSE;
+
     CREATE TABLE IF NOT EXISTS push_subscriptions (
       id SERIAL PRIMARY KEY,
       username TEXT NOT NULL,
